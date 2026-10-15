@@ -16,6 +16,7 @@ mod test_info_during_waitack;
 mod test_invite_auth_challenge;
 mod test_invite_overlap;
 mod test_prack;
+mod test_prack_uas;
 mod test_proxy_headers;
 mod test_refer;
 mod test_refer_notify;
