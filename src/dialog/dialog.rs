@@ -405,6 +405,11 @@ pub struct DialogInner {
     /// the same address, port and transport (RFC 3261 §9.1), whatever the
     /// Request-URI resolves to.
     pub(super) invite_destination: Mutex<Option<SipAddr>>,
+    /// Where this dialog's requests are sent instead of the address its
+    /// remote target resolves to (`set_destination`); a route set still
+    /// takes precedence. Shared with the dialog's INVITE transactions, which
+    /// send the ACK of a 2xx.
+    pub(super) destination: Arc<Mutex<Option<SipAddr>>>,
     /// `cancel()` was called on this UAC dialog's INVITE.
     pub(super) cancel_requested: AtomicBool,
     /// That CANCEL waits for a provisional response (RFC 3261 §9.1).
@@ -605,6 +610,7 @@ impl DialogInner {
             server_connection: Mutex::new(None),
             dialback_target: Mutex::new(None),
             invite_destination: Mutex::new(None),
+            destination: Arc::new(Mutex::new(None)),
             cancel_requested: AtomicBool::new(false),
             cancel_deferred: AtomicBool::new(false),
             initial_ack: Mutex::new(None),
@@ -836,6 +842,9 @@ impl DialogInner {
             affinity_connection,
         );
 
+        // An address the application gave for this dialog's requests; a
+        // route set takes precedence.
+        tx.destination = self.destination_without_routes();
         tx.dialog_route_set = Some(self.route_set.lock().clone());
 
         match tx.send().await {
@@ -1042,6 +1051,37 @@ impl DialogInner {
                         .is_some_and(|rseq| (1..=0x7fff_ffff).contains(&rseq))))
     }
 
+    /// Send this dialog's requests to `destination` instead of the address
+    /// the remote target resolves to; `None` resolves the remote target
+    /// again. The Request-URI stays the remote target.
+    ///
+    /// For a peer whose Contact cannot be reached directly, for example a
+    /// UA behind NAT that subscribed over UDP: its NOTIFYs go to the
+    /// address the SUBSCRIBE came from and still carry its Contact as
+    /// Request-URI (RFC 3261 §12.2.1.1). A route set takes precedence:
+    /// with one, requests go to its first entry as before.
+    ///
+    /// The ACK of a 2xx to one of the dialog's INVITEs goes there too, also
+    /// when the 2xx came from another branch of a forked INVITE; for the
+    /// initial INVITE, set the destination before its 2xx comes in.
+    pub fn set_destination(&self, destination: Option<SipAddr>) {
+        *self.destination.lock() = destination;
+    }
+
+    /// The address set with [`Self::set_destination`].
+    pub fn destination(&self) -> Option<SipAddr> {
+        self.destination.lock().clone()
+    }
+
+    /// The address set with [`Self::set_destination`], unless a route set
+    /// decides the next hop.
+    fn destination_without_routes(&self) -> Option<SipAddr> {
+        if !self.route_set.lock().is_empty() {
+            return None;
+        }
+        self.destination()
+    }
+
     /// Update the stored route set from Record-Route headers present in a response.
     ///
     /// Client dialogs learn their route set from the 2xx response that establishes
@@ -1171,16 +1211,20 @@ impl DialogInner {
 
     /// The listener address whose transport matches the one an in-dialog
     /// request will be sent over: the reliable flow reused by affinity, else
-    /// the outbound proxy, else the transport of the first route, else of the
-    /// remote target. The Via must name the transport the request is sent on
-    /// (RFC 3261 §18.1.1); `make_invite_request` does the same for the
-    /// initial INVITE. `None` keeps the endpoint's default (first) listener,
+    /// the outbound proxy, else the transport of the first route or of the
+    /// dialog's destination, else of the remote target. The Via must name
+    /// the transport the request is sent on (RFC 3261 §18.1.1);
+    /// `make_invite_request` does the same for the initial INVITE. `None` keeps the endpoint's default (first) listener,
     /// also when a target locator decides the transport at send time.
     fn via_addr_for_send_transport(&self) -> Option<crate::transport::SipAddr> {
         use crate::sip::uri::ParamsExt;
 
+        let destination = self
+            .destination_without_routes()
+            .filter(|_| self.endpoint_inner.transport_layer.outbound.is_none());
         let transport = match self.resolve_affinity_connection() {
             Some(connection) => connection.get_addr().r#type,
+            None if destination.is_some() => destination.and_then(|d| d.r#type),
             None if self.endpoint_inner.locator.is_some() => None,
             None => match self.endpoint_inner.transport_layer.outbound.as_ref() {
                 Some(outbound) => outbound.r#type,
@@ -1421,6 +1465,10 @@ impl DialogInner {
         tx.force_success_ack = options.is_some() && !tx.defer_success_ack;
         tx.set_invite_reservation(reservation);
 
+        // An address the application gave for this dialog's requests; a
+        // route set takes precedence.
+        tx.destination = self.destination_without_routes();
+        tx.dialog_destination = Some(self.destination.clone());
         // A live flow supplies its actual peer address to before_send.
         if method == Method::Cancel && tx.connection.is_none() {
             tx.destination = self.invite_destination.lock().clone();
@@ -2069,6 +2117,7 @@ impl DialogInner {
             server_connection: Mutex::new(None),
             dialback_target: Mutex::new(None),
             invite_destination: Mutex::new(None),
+            destination: Arc::new(Mutex::new(None)),
             cancel_requested: AtomicBool::new(false),
             cancel_deferred: AtomicBool::new(false),
             initial_ack: Mutex::new(None),
@@ -2578,6 +2627,18 @@ impl Dialog {
             Dialog::ClientSubscription(d) => d.inner.set_remote_target(uri, contact),
             Dialog::ServerPublication(d) => d.inner.set_remote_target(uri, contact),
             Dialog::ClientPublication(d) => d.inner.set_remote_target(uri, contact),
+        }
+    }
+
+    /// Send this dialog's requests to `destination` instead of the address
+    /// its remote target resolves to; see [`DialogInner::set_destination`].
+    pub fn set_destination(&self, destination: Option<SipAddr>) {
+        match self {
+            Dialog::Invite(d) => d.inner.set_destination(destination),
+            Dialog::ServerSubscription(d) => d.inner.set_destination(destination),
+            Dialog::ClientSubscription(d) => d.inner.set_destination(destination),
+            Dialog::ServerPublication(d) => d.inner.set_destination(destination),
+            Dialog::ClientPublication(d) => d.inner.set_destination(destination),
         }
     }
 
