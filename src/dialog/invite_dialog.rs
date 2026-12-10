@@ -61,6 +61,15 @@ impl Drop for InitialAckGuard {
     }
 }
 
+/// The requests an early dialog passes to the application (see
+/// `InviteDialog::handle_early_request`).
+pub(super) fn is_early_dialog_request(method: &Method) -> bool {
+    matches!(
+        method,
+        Method::Options | Method::Info | Method::Message | Method::Update
+    )
+}
+
 impl InviteDialog {
     pub fn from_inner(inner: DialogInnerRef) -> Self {
         Self { inner }
@@ -547,6 +556,11 @@ impl InviteDialog {
                         } else {
                             None
                         };
+                        if !resp.body.is_empty() {
+                            // The answer to our offer (see
+                            // `handle_provisional_response`).
+                            self.inner.early_answer.store(true, Ordering::Relaxed);
+                        }
                         // The provisional establishes the early dialog before
                         // PRACK completes. IMS may send UPDATE as soon as it
                         // receives PRACK, even before we consume its 200 OK.
@@ -1051,6 +1065,11 @@ impl InviteDialog {
                 tx.reply(StatusCode::BadRequest).await?;
                 return Ok(());
             }
+            if !tx.original.body.is_empty() && self.offer_pending() {
+                debug!(id = %self.id(), "update with an offer while ours is unanswered");
+                tx.reply(StatusCode::RequestPending).await?;
+                return Ok(());
+            }
             return self.handle_update(tx).await;
         }
 
@@ -1115,6 +1134,15 @@ impl InviteDialog {
                     ));
                 }
             }
+        }
+
+        // OPTIONS, INFO and MESSAGE in an early UAC dialog (RFC 3261 §12):
+        // passed to the application as in a confirmed dialog.
+        if self.role() == TransactionRole::Client
+            && !self.inner.is_terminated()
+            && is_early_dialog_request(&tx.original.method)
+        {
+            return self.handle_early_request(tx).await;
         }
 
         // Before a final response, keep the normal overlap admission (500
@@ -1185,6 +1213,35 @@ impl InviteDialog {
             .make_response(&tx.original, status, headers, None);
         tx.respond(response).await?;
         Ok(false)
+    }
+
+    /// OPTIONS, INFO, MESSAGE or UPDATE in a dialog that is not confirmed:
+    /// raised to the application as in a confirmed dialog, which answers
+    /// through the handle; the dialog keeps its state. An UPDATE with an
+    /// offer while the offer in our INVITE has no answer is rejected with
+    /// 491 (RFC 3311 §5.2).
+    pub(super) async fn handle_early_request(&mut self, tx: &mut Transaction) -> Result<()> {
+        let method = tx.original.method.clone();
+        debug!(id = %self.id(), %method, state = %self.inner.state.lock(), "received request in early dialog");
+        if method == Method::Update && !tx.original.body.is_empty() && self.offer_pending() {
+            debug!(id = %self.id(), "update with an offer while ours is unanswered");
+            tx.reply(StatusCode::RequestPending).await?;
+            return Ok(());
+        }
+        match method {
+            Method::Options => self.handle_options(tx).await,
+            Method::Info => self.handle_info(tx).await,
+            Method::Message => self.handle_message(tx).await,
+            _ => self.handle_update(tx).await,
+        }
+    }
+
+    /// The UAC's INVITE carried an offer and no provisional response has
+    /// carried the answer yet.
+    fn offer_pending(&self) -> bool {
+        self.role() == TransactionRole::Client
+            && !self.inner.initial_request.lock().body.is_empty()
+            && !self.inner.early_answer.load(Ordering::Relaxed)
     }
 
     async fn handle_bye(&mut self, tx: &mut Transaction) -> Result<()> {
