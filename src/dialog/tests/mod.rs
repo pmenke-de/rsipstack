@@ -4,6 +4,7 @@ mod test_authenticate;
 mod test_bye_during_ack;
 mod test_cancel_2xx_race;
 mod test_cancel_destination;
+mod test_cancel_with_headers;
 mod test_client_dialog;
 mod test_connection_affinity;
 mod test_cseq_concurrency;
