@@ -380,6 +380,8 @@ pub struct DialogInner {
     pub(super) invite_destination: Mutex<Option<SipAddr>>,
     /// `cancel()` was called on this UAC dialog's INVITE.
     pub(super) cancel_requested: AtomicBool,
+    /// Extra headers for that CANCEL (`cancel_with_headers`).
+    pub(super) cancel_headers: Mutex<Vec<Header>>,
     /// That CANCEL waits for a provisional response (RFC 3261 §9.1).
     pub(super) cancel_deferred: AtomicBool,
     pub(super) initial_ack: Mutex<Option<Arc<InviteAck>>>,
@@ -581,6 +583,7 @@ impl DialogInner {
             dialback_target: Mutex::new(None),
             invite_destination: Mutex::new(None),
             cancel_requested: AtomicBool::new(false),
+            cancel_headers: Mutex::new(Vec::new()),
             cancel_deferred: AtomicBool::new(false),
             initial_ack: Mutex::new(None),
             reinvite_ack: Mutex::new(None),
@@ -2048,6 +2051,7 @@ impl DialogInner {
             dialback_target: Mutex::new(None),
             invite_destination: Mutex::new(None),
             cancel_requested: AtomicBool::new(false),
+            cancel_headers: Mutex::new(Vec::new()),
             cancel_deferred: AtomicBool::new(false),
             initial_ack: Mutex::new(None),
             reinvite_ack: Mutex::new(None),

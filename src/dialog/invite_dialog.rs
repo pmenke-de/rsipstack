@@ -330,6 +330,13 @@ impl InviteDialog {
     /// Once a final response arrived there is nothing to cancel: `Ok(())`.
     /// A UAS cannot send CANCEL: an error; end the INVITE with `reject()`.
     pub async fn cancel(&self) -> Result<()> {
+        self.cancel_with_headers(Vec::new()).await
+    }
+
+    /// [`cancel`](Self::cancel) with `headers` added to the CANCEL, e.g. a
+    /// `Reason` (RFC 3326). A deferred CANCEL keeps them until it is sent;
+    /// a later call before then replaces them.
+    pub async fn cancel_with_headers(&self, headers: Vec<Header>) -> Result<()> {
         if self.role() != TransactionRole::Client {
             return Err(crate::Error::DialogError(
                 "cancel is a UAC operation; use reject()".to_string(),
@@ -341,6 +348,9 @@ impl InviteDialog {
             // Decided under the state lock, so `process_invite` either sees
             // the deferred CANCEL after leaving Calling or we see it left.
             let state = self.inner.state.lock();
+            if state.can_cancel() {
+                *self.inner.cancel_headers.lock() = headers;
+            }
             match *state {
                 DialogState::Calling(_) => {
                     self.inner.record_local_termination();
@@ -386,7 +396,8 @@ impl InviteDialog {
         });
     }
 
-    /// Send the CANCEL for the initial INVITE, whatever the dialog state.
+    /// Send the CANCEL for the initial INVITE, whatever the dialog state,
+    /// with the headers `cancel_with_headers` stored.
     pub(super) async fn send_cancel(&self) -> Result<()> {
         debug!(id = %self.id(), "sending cancel request");
         let mut cancel_request = self.inner.initial_request.lock().clone();
@@ -401,6 +412,9 @@ impl InviteDialog {
             .mut_seq(invite_seq)?
             .mut_method(Method::Cancel)?;
         cancel_request.body = vec![];
+        for header in self.inner.cancel_headers.lock().iter() {
+            cancel_request.headers_mut().push(header.clone());
+        }
         let Some(response) = self.inner.do_request(cancel_request).await? else {
             return Ok(());
         };
