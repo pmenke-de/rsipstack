@@ -54,6 +54,16 @@ pub(crate) fn content_length(headers: &Headers) -> Result<Option<usize>, Error> 
 /// Parse only the start line and headers, never an incomplete body. UDP may use
 /// these headers to answer a framing error; they must not reach the application.
 pub(crate) fn parse_message_head(data: &[u8]) -> Result<(SipMessage, usize), Error> {
+    let (message, body_start) = parse_message_head_unvalidated(data)?;
+    validate_message_headers(&message)?;
+    Ok((message, body_start))
+}
+
+/// [`parse_message_head`] without the checks of the header values
+/// (`validate_message_headers`): the start line and the header block only.
+/// For a stateless error response to a request whose other headers are
+/// broken (RFC 3261 §8.2.7, §18.3).
+pub(crate) fn parse_message_head_unvalidated(data: &[u8]) -> Result<(SipMessage, usize), Error> {
     let sep = find_double_crlf(data)
         .ok_or_else(|| Error::ParseError("SIP message: missing \\r\\n\\r\\n separator".into()))?;
 
@@ -110,7 +120,6 @@ pub(crate) fn parse_message_head(data: &[u8]) -> Result<(SipMessage, usize), Err
     } else {
         parse_request_line(start_str, headers, vec![])?
     };
-    validate_message_headers(&message)?;
     Ok((message, body_start))
 }
 
