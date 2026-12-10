@@ -376,7 +376,16 @@ impl SipConnection {
         }
     }
 
+    /// Closes the connection. For a stream connection this cancels its
+    /// token first, which ends its read loop: the transport layer retires
+    /// it and reports [`TransportEvent::Closed`] without waiting for the
+    /// peer to answer.
     pub async fn close(&self) -> Result<()> {
+        if self.is_stream() {
+            if let Some(token) = self.cancel_token() {
+                token.cancel();
+            }
+        }
         match self {
             SipConnection::Channel(transport) => transport.close().await,
             SipConnection::Udp(_) => Ok(()), // UDP has no connection state
