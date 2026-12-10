@@ -71,6 +71,12 @@ impl Fixture {
         inner.set_remote_target("sip:peer@127.0.0.1:5060".try_into().unwrap(), None);
         inner.set_server_connection(Some(conn.clone()));
         *inner.state.lock() = DialogState::Confirmed(id, Default::default());
+        // The INVITE's offer has its answer, also in the tests that put the
+        // dialog back into Early: an UPDATE offer there is not a glare
+        // (RFC 3311 §5.2).
+        inner
+            .early_answer
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         Self {
             dialog: InviteDialog::from_inner(inner),
             states,
