@@ -4,7 +4,7 @@ use super::subscription::ServerSubscriptionDialog;
 use super::DialogId;
 use crate::platform::CancellationToken;
 use crate::prelude::*;
-use crate::sip::{Header, Request};
+use crate::sip::{Header, Request, StatusCode};
 use crate::{
     transaction::transaction::{Transaction, TransactionEvent},
     Result,
@@ -128,6 +128,41 @@ impl ServerInviteDialog {
     /// headers, body, and other information.
     pub fn initial_request(&self) -> Request {
         self.inner.initial_request.lock().clone()
+    }
+
+    /// See [`InviteDialog::supports_100rel`](super::invite_dialog::InviteDialog::supports_100rel).
+    pub fn supports_100rel(&self) -> bool {
+        self.inner.supports_100rel
+    }
+
+    /// See [`InviteDialog::requires_100rel`](super::invite_dialog::InviteDialog::requires_100rel).
+    pub fn requires_100rel(&self) -> bool {
+        self.inner.requires_100rel()
+    }
+
+    /// Send a provisional response reliably (RFC 3262 §3); see
+    /// [`InviteDialog::reliable_provisional`](super::invite_dialog::InviteDialog::reliable_provisional).
+    pub fn reliable_provisional(
+        &self,
+        status: StatusCode,
+        headers: Option<Vec<Header>>,
+        body: Option<Vec<u8>>,
+    ) -> Result<()> {
+        self.inner.send_reliable_provisional(status, headers, body)
+    }
+
+    /// See [`InviteDialog::ringing_reliable`](super::invite_dialog::InviteDialog::ringing_reliable).
+    pub fn ringing_reliable(
+        &self,
+        headers: Option<Vec<Header>>,
+        body: Option<Vec<u8>>,
+    ) -> Result<()> {
+        let status = if body.is_some() {
+            StatusCode::SessionProgress
+        } else {
+            StatusCode::Ringing
+        };
+        self.reliable_provisional(status, headers, body)
     }
 
     pub fn ringing(&self, headers: Option<Vec<Header>>, body: Option<Vec<u8>>) -> Result<()> {
@@ -283,6 +318,7 @@ impl ServerInviteDialog {
             headers,
             None,
         );
+        self.inner.release_final_response(&resp);
         self.inner
             .tu_sender
             .send(TransactionEvent::Respond(resp))
