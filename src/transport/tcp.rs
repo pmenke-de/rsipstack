@@ -17,6 +17,16 @@ use tracing::debug;
 type TcpInner =
     StreamConnectionInner<tokio::io::ReadHalf<TcpStream>, tokio::io::WriteHalf<TcpStream>>;
 
+/// Sets `TCP_NODELAY`. With Nagle's algorithm a small message waits until the
+/// peer has acknowledged the one before, and a peer that delays its
+/// acknowledgements takes up to 40 ms (Linux) for that. A failure costs only
+/// that delay, so the connection goes on.
+pub(crate) fn set_nodelay(stream: &TcpStream) {
+    if let Err(e) = stream.set_nodelay(true) {
+        debug!(error = %e, "failed to set TCP_NODELAY");
+    }
+}
+
 #[derive(Clone)]
 pub struct TcpConnection {
     pub inner: Arc<TcpInner>,
@@ -30,6 +40,7 @@ impl TcpConnection {
     ) -> Result<Self> {
         let socket_addr = remote.get_socketaddr()?;
         let stream = TcpStream::connect(socket_addr).await?;
+        set_nodelay(&stream);
 
         let local_addr = SipAddr {
             r#type: Some(crate::sip::transport::Transport::Tcp),

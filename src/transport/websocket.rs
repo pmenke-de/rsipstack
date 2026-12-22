@@ -274,6 +274,7 @@ impl WebSocketConnection {
             .insert("sec-websocket-protocol", "sip".parse().unwrap());
 
         let (ws_stream, _) = connect_async(request).await?;
+        crate::transport::tcp::set_nodelay(ws_stream.get_ref().get_ref());
         let local_addr = SipAddr {
             r#type: Some(
                 remote

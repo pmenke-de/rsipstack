@@ -686,6 +686,7 @@ impl TlsConnection {
             .to_owned();
 
         let stream = TcpStream::connect(socket_addr).await?;
+        crate::transport::tcp::set_nodelay(&stream);
         let local_addr = SipAddr {
             r#type: Some(crate::sip::transport::Transport::Tls),
             addr: stream.local_addr()?.into(),
