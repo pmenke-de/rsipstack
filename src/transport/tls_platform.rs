@@ -15,6 +15,7 @@
 use crate::platform::CancellationToken;
 use crate::sip::HasHeaders;
 use crate::sip::{SipMessage, Transport};
+use crate::transport::bad_request::reject_stream_message;
 use crate::transport::connection::{TransportEvent, TransportSender};
 use crate::transport::connection::{KEEPALIVE_REQUEST, KEEPALIVE_RESPONSE};
 use crate::transport::{SipAddr, SipConnection};
@@ -138,6 +139,8 @@ impl PlatformTlsConnection {
         let connection = SipConnection::TlsPlatform(self.clone());
         let remote_addr = self.remote_addr.clone();
         let remote_socket_addr = remote_addr.get_socketaddr()?;
+        // For the To tag of a stateless 400.
+        let tag_seed = crate::transaction::random_text(32);
         let mut buffer: Vec<u8> = Vec::new();
         loop {
             let chunk = match self.stream.recv().await {
@@ -176,13 +179,37 @@ impl PlatformTlsConnection {
                         buffer.drain(..KEEPALIVE_RESPONSE.len());
                     }
                     Some(Frame::Message(len)) => {
-                        let msg = SipMessage::try_from(&buffer[..len])?;
-                        buffer.drain(..len);
-                        let msg = SipConnection::update_msg_received(
+                        let packet: Vec<u8> = buffer.drain(..len).collect();
+                        let msg = match SipMessage::try_from(packet.as_slice()) {
+                            Ok(msg) => msg,
+                            // The next message starts right behind this one:
+                            // answer it if possible and keep the connection.
+                            Err(error) => {
+                                let response = reject_stream_message(
+                                    &packet,
+                                    &error,
+                                    remote_socket_addr,
+                                    self.transport,
+                                    &tag_seed,
+                                );
+                                if let Some(response) = response {
+                                    self.send_message(response.into()).await?;
+                                }
+                                continue;
+                            }
+                        };
+                        let msg = match SipConnection::update_msg_received(
                             msg,
                             remote_socket_addr,
                             self.transport,
-                        )?;
+                        ) {
+                            Ok(msg) => msg,
+                            Err(e) => {
+                                // Without a usable Via there is no response either.
+                                tracing::warn!(src = %remote_addr, error = %e, "dropping a request without a usable Via");
+                                continue;
+                            }
+                        };
                         if let Err(e) = sender.send(TransportEvent::Incoming(
                             msg,
                             connection.clone(),
@@ -249,7 +276,8 @@ fn frame(buf: &[u8]) -> Result<Option<Frame>> {
         }
         return Ok(None);
     };
-    let (message, body_start) = crate::sip::parser::parse_message_head(&buf[..headers_end + 4])?;
+    let (message, body_start) =
+        crate::sip::parser::parse_message_head_unvalidated(&buf[..headers_end + 4])?;
     let content_length = crate::sip::parser::content_length(message.headers())?
         .ok_or_else(|| Error::Error("Missing Content-Length on SIP stream".into()))?;
     let total = body_start
@@ -477,5 +505,65 @@ mod tcp_connector_tests {
         };
         assert_eq!(connection.transport(), Transport::Tcp);
         drop(peer.await.unwrap());
+    }
+
+    /// A header value out of grammar costs the message, not the connection.
+    #[tokio::test]
+    async fn invalid_header_value_gets_400_and_the_connection_goes_on() {
+        fn options(call_id: &str, expires: &str) -> String {
+            format!(
+                concat!(
+                    "OPTIONS sip:alice@example.com SIP/2.0\r\n",
+                    "Via: SIP/2.0/TCP 192.0.2.1:5060;branch=z9hG4bK1\r\n",
+                    "From: <sip:bob@example.com>;tag=1\r\n",
+                    "To: <sip:alice@example.com>\r\n",
+                    "Call-ID: {}\r\n",
+                    "CSeq: 1 OPTIONS\r\n",
+                    "Expires: {}\r\n",
+                    "Content-Length: 0\r\n",
+                    "\r\n",
+                ),
+                call_id, expires
+            )
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = SipAddr {
+            r#type: Some(Transport::Tcp),
+            addr: listener.local_addr().unwrap().into(),
+        };
+        let (conn, accepted) = tokio::join!(
+            PlatformTlsConnection::connect_with(
+                Arc::new(TcpConnector),
+                Transport::Tcp,
+                &target,
+                None,
+                None
+            ),
+            listener.accept()
+        );
+        let (conn, mut peer) = (conn.unwrap(), accepted.unwrap().0);
+        let segment = options("broken", "soon") + &options("valid", "60");
+        peer.write_all(segment.as_bytes()).await.unwrap();
+
+        let (tx, mut rx) = crate::platform::mpsc::unbounded_channel();
+        tokio::spawn(async move { conn.serve_loop(tx).await });
+        let Some(TransportEvent::Incoming(SipMessage::Request(request), _, _)) = rx.recv().await
+        else {
+            panic!("expected an incoming request");
+        };
+        let call_id = |headers: &crate::sip::Headers| {
+            headers.iter().find_map(|h| match h {
+                crate::sip::Header::CallId(id) => Some(id.value().to_string()),
+                _ => None,
+            })
+        };
+        assert_eq!(call_id(&request.headers).as_deref(), Some("valid"));
+        let mut buf = vec![0u8; 2048];
+        let n = peer.read(&mut buf).await.unwrap();
+        let SipMessage::Response(response) = SipMessage::try_from(&buf[..n]).unwrap() else {
+            panic!("expected a response");
+        };
+        assert_eq!(response.status_code, crate::sip::StatusCode::BadRequest);
+        assert_eq!(call_id(&response.headers).as_deref(), Some("broken"));
     }
 }

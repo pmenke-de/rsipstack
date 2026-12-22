@@ -294,3 +294,281 @@ async fn udp_malformed_cancel_never_gets_stateless_response() {
     )
     .await;
 }
+
+/// Sends `invalid` over `stream` and, in the same segment, a valid request
+/// and a keepalive ping. Only the valid request may reach the application;
+/// what the peer reads before the pong is the response to `invalid`.
+async fn malformed_stream<S>(
+    stream: &mut S,
+    incoming: &mut tokio::sync::mpsc::UnboundedReceiver<TransportEvent>,
+    invalid: &[u8],
+) -> Option<Response>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut bytes = invalid.to_vec();
+    bytes.extend_from_slice(&packet(false, "Content-Length: 7\r\n", b"barrier"));
+    bytes.extend_from_slice(b"\r\n\r\n");
+    stream.write_all(&bytes).await.unwrap();
+    let Some(TransportEvent::Incoming(message, _, _)) = incoming.recv().await else {
+        panic!("no incoming message")
+    };
+    assert_eq!(
+        body(message),
+        b"barrier",
+        "malformed message reached application"
+    );
+    let mut read = Vec::new();
+    while read != b"\r\n" && !read.ends_with(b"\r\n\r\n\r\n") {
+        read.push(stream.read_u8().await.unwrap());
+    }
+    read.truncate(read.len() - 2);
+    (!read.is_empty()).then(|| Response::try_from(read).unwrap())
+}
+
+/// A TCP connection to a served [`TcpConnection`].
+///
+/// [`TcpConnection`]: crate::transport::tcp::TcpConnection
+async fn tcp_pair() -> (
+    tokio::net::TcpStream,
+    tokio::sync::mpsc::UnboundedReceiver<TransportEvent>,
+    tokio::task::JoinHandle<crate::Result<()>>,
+) {
+    use crate::transport::{stream::StreamConnection, tcp::TcpConnection, SipAddr};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let peer = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let (accepted, _) = listener.accept().await.unwrap();
+    let local = SipAddr::new(crate::sip::Transport::Tcp, addr.into());
+    let server = TcpConnection::from_stream(accepted, local, None).unwrap();
+    let (sender, incoming) = unbounded_channel();
+    let serve = tokio::spawn(async move { server.serve_loop(sender, Duration::ZERO).await });
+    (peer, incoming, serve)
+}
+
+fn assert_bad_request(response: &Response) {
+    assert_eq!(response.status_code, StatusCode::BadRequest);
+    assert_eq!(response.cseq_header().unwrap().value(), "1 INVITE");
+    assert_eq!(response.call_id_header().unwrap().value(), "framing");
+    assert!(response.to_header().unwrap().tag().unwrap().is_some());
+}
+
+#[tokio::test]
+async fn tcp_invalid_header_value_gets_400_and_the_connection_goes_on() {
+    timeout(Duration::from_secs(5), async {
+        let (mut peer, mut incoming, _serve) = tcp_pair().await;
+        let port = peer.local_addr().unwrap().port();
+        for header in [
+            "Expires: soon\r\n",
+            "Max-Forwards: many\r\n",
+            "Contact: <>\r\n",
+            "Date: yesterday\r\n",
+        ] {
+            for rport in [false, true] {
+                let invalid = wire(
+                    "INVITE sip:b@example.com SIP/2.0",
+                    if rport {
+                        "192.0.2.1:5060;rport"
+                    } else {
+                        "192.0.2.1:5060"
+                    },
+                    &format!("{header}Content-Length: 2\r\n"),
+                    b"ab",
+                );
+                let first = malformed_stream(&mut peer, &mut incoming, &invalid)
+                    .await
+                    .expect("no response");
+                assert_bad_request(&first);
+                let via = first.via_header().unwrap().value().to_string();
+                assert!(via.contains("received=127.0.0.1"), "{via}");
+                assert_eq!(via.contains(&format!("rport={port}")), rport, "{via}");
+                // RFC 3261 §8.2.7: the same To tag for the same request.
+                let second = malformed_stream(&mut peer, &mut incoming, &invalid)
+                    .await
+                    .expect("no response");
+                assert_eq!(
+                    first.to_header().unwrap().value(),
+                    second.to_header().unwrap().value()
+                );
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn tcp_malformed_message_without_response_is_dropped() {
+    timeout(Duration::from_secs(5), async {
+        let (mut peer, mut incoming, _serve) = tcp_pair().await;
+        let invalid = "Expires: soon\r\nContent-Length: 2\r\n";
+        for start in [
+            "SIP/2.0 200 OK",
+            "ACK sip:b@example.com SIP/2.0",
+            "CANCEL sip:b@example.com SIP/2.0",
+        ] {
+            let message = wire(start, "127.0.0.1:5060", invalid, b"ab");
+            let response = malformed_stream(&mut peer, &mut incoming, &message).await;
+            assert!(response.is_none(), "{start} was answered");
+        }
+        // Requests the 400 cannot be built for: without a Via, and with an
+        // unusable CSeq.
+        for message in [
+            "OPTIONS sip:b@example.com SIP/2.0\r\nContent-Length: 2\r\n\r\nab",
+            "OPTIONS sip:b@example.com SIP/2.0\r\nVia: SIP/2.0/TCP 127.0.0.1;branch=z9hG4bK-1\r\nFrom: <sip:a@example.com>;tag=a\r\nTo: <sip:b@example.com>\r\nCall-ID: framing\r\nCSeq: one OPTIONS\r\nContent-Length: 2\r\n\r\nab",
+        ] {
+            let response = malformed_stream(&mut peer, &mut incoming, message.as_bytes()).await;
+            assert!(response.is_none(), "answered: {message}");
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn tcp_invalid_framing_ends_the_connection() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    for length in [
+        "Expires: soon\r\nContent-Length: xyz\r\n",
+        "Expires: soon\r\nContent-Length: 2\r\nl: 3\r\n",
+        "Expires: soon\r\nContent-Length: 65536\r\n",
+        "Expires: soon\r\n",
+    ] {
+        timeout(Duration::from_secs(5), async {
+            let (mut peer, mut incoming, serve) = tcp_pair().await;
+            peer.write_all(&packet(false, length, b"ab")).await.unwrap();
+            assert!(serve.await.unwrap().is_err(), "{length:?}");
+            assert!(incoming.recv().await.is_none());
+            let mut read = Vec::new();
+            peer.read_to_end(&mut read).await.ok();
+            assert!(read.is_empty(), "answered: {length:?}");
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[test]
+fn stream_decoder_skips_a_message_with_an_invalid_header_value() {
+    let mut codec = SipCodec::new();
+    let mut bytes =
+        BytesMut::from(packet(false, "Expires: soon\r\nContent-Length: 3\r\n", b"a").as_slice());
+    assert!(codec.decode(&mut bytes).unwrap().is_none());
+    bytes.extend_from_slice(b"bc");
+    let next = packet(true, "l: 0\r\n", b"");
+    bytes.extend_from_slice(&next);
+    assert!(codec.decode(&mut bytes).is_err());
+    assert_eq!(bytes.as_ref(), next);
+    assert!(codec.decode(&mut bytes).unwrap().is_some());
+}
+
+#[cfg(feature = "rustls")]
+#[tokio::test]
+async fn tls_invalid_header_value_gets_400_and_the_connection_goes_on() {
+    use super::test_tls_reload::generate_test_cert;
+    use crate::transport::{stream::StreamConnection, tls::TlsConnection, SipAddr};
+    use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+    use rustls::{
+        client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+        DigitallySignedStruct, SignatureScheme,
+    };
+    use std::sync::Arc;
+
+    /// Accepts the test's self-signed certificate.
+    #[derive(Debug)]
+    struct AcceptAny(Vec<SignatureScheme>);
+
+    type Verified<T> = Result<T, rustls::Error>;
+
+    impl ServerCertVerifier for AcceptAny {
+        fn verify_server_cert(
+            &self,
+            _: &CertificateDer<'_>,
+            _: &[CertificateDer<'_>],
+            _: &ServerName<'_>,
+            _: &[u8],
+            _: UnixTime,
+        ) -> Verified<ServerCertVerified> {
+            Ok(ServerCertVerified::assertion())
+        }
+        fn verify_tls12_signature(
+            &self,
+            _: &[u8],
+            _: &CertificateDer<'_>,
+            _: &DigitallySignedStruct,
+        ) -> Verified<HandshakeSignatureValid> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+        fn verify_tls13_signature(
+            &self,
+            _: &[u8],
+            _: &CertificateDer<'_>,
+            _: &DigitallySignedStruct,
+        ) -> Verified<HandshakeSignatureValid> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            self.0.clone()
+        }
+    }
+
+    let (cert, key) = generate_test_cert("localhost").unwrap();
+    let server_config = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from_pem_slice(cert.as_bytes()).unwrap()],
+            PrivateKeyDer::from_pem_slice(key.as_bytes()).unwrap(),
+        )
+        .unwrap();
+    let client_config = rustls::ClientConfig::builder();
+    let schemes = client_config
+        .crypto_provider()
+        .signature_verification_algorithms
+        .supported_schemes();
+    let client_config = client_config
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AcceptAny(schemes)))
+        .with_no_client_auth();
+
+    timeout(Duration::from_secs(5), async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config));
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
+        let (peer, accepted) = tokio::join!(
+            async {
+                let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+                let name = ServerName::try_from("localhost").unwrap();
+                connector.connect(name, tcp).await.unwrap()
+            },
+            async {
+                let (tcp, _) = listener.accept().await.unwrap();
+                acceptor.accept(tcp).await.unwrap()
+            }
+        );
+        let mut peer = peer;
+        let tls = crate::sip::Transport::Tls;
+        let remote = accepted.get_ref().0.peer_addr().unwrap();
+        let server = TlsConnection::from_server_stream(
+            accepted,
+            SipAddr::new(tls, addr.into()),
+            SipAddr::new(tls, remote.into()),
+            None,
+        )
+        .await
+        .unwrap();
+        let (sender, mut incoming) = unbounded_channel();
+        tokio::spawn(async move { server.serve_loop(sender, Duration::ZERO).await });
+        let invalid = packet(false, "Expires: soon\r\nContent-Length: 2\r\n", b"ab");
+        let response = malformed_stream(&mut peer, &mut incoming, &invalid)
+            .await
+            .expect("no response");
+        assert_bad_request(&response);
+    })
+    .await
+    .unwrap();
+}
