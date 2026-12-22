@@ -1,8 +1,9 @@
 use crate::platform::CancellationToken;
-use crate::sip::SipMessage;
+use crate::sip::{parser::parse_message_head_unvalidated, SipMessage};
 use crate::transport::tcp_listener::accept_or_cancelled;
 use crate::{
     transport::{
+        bad_request::reject_stream_message,
         connection::{TransportSender, KEEPALIVE_REQUEST, KEEPALIVE_RESPONSE},
         sip_addr::SipAddr,
         stream::StreamConnection,
@@ -305,6 +306,41 @@ impl WebSocketConnection {
     pub fn cancel_token(&self) -> Option<CancellationToken> {
         self.cancel_token.clone()
     }
+
+    /// Passes one SIP message to the application, or answers a request the
+    /// parser rejects with a stateless 400 where that is possible. `tag_seed`
+    /// is for the To tag of the 400. An error ends the connection.
+    async fn receive(&self, data: &[u8], sender: &TransportSender, tag_seed: &str) -> Result<()> {
+        let remote_addr = &self.inner.remote_addr;
+        let source = remote_addr.get_socketaddr()?;
+        let transport = remote_addr.r#type.unwrap_or_default();
+        let message = match SipMessage::try_from(data) {
+            Ok(message) => message,
+            Err(error) if parse_message_head_unvalidated(data).is_ok() => {
+                let response = reject_stream_message(data, &error, source, transport, tag_seed);
+                return match response {
+                    Some(response) => self.send_message(response.into()).await,
+                    None => Ok(()),
+                };
+            }
+            Err(e) => {
+                warn!(error = %e, src = %remote_addr, len = data.len(), "Error parsing SIP message");
+                return Ok(());
+            }
+        };
+        match SipConnection::update_msg_received(message, source, transport) {
+            Ok(message) => sender.send(TransportEvent::Incoming(
+                message,
+                SipConnection::WebSocket(self.clone()),
+                remote_addr.clone(),
+            ))?,
+            // Without a usable Via there is no response either.
+            Err(e) => {
+                warn!(src = %remote_addr, error = %e, "dropping a request without a usable Via")
+            }
+        }
+        Ok(())
+    }
 }
 
 #[async_trait::async_trait]
@@ -332,9 +368,9 @@ impl StreamConnection for WebSocketConnection {
     }
 
     async fn serve_loop(&self, sender: TransportSender, idle_timeout: Duration) -> Result<()> {
-        let sip_connection = SipConnection::WebSocket(self.clone());
-
         let remote_addr = self.inner.remote_addr.clone();
+        // For the To tag of a stateless 400.
+        let tag_seed = crate::transaction::random_text(32);
         let mut ws_read = match self.inner.ws_read.lock().await.take() {
             Some(ws_read) => ws_read,
             None => {
@@ -362,29 +398,12 @@ impl StreamConnection for WebSocketConnection {
                 break;
             };
             match msg {
+                // SIP may come in text and in binary messages (RFC 7118 section 4.2).
                 Ok(Message::Text(text)) => {
                     info!(src = %remote_addr, raw_message = ?text.as_str(), "websocket message received");
-                    match SipMessage::try_from(text.as_str()) {
-                        Ok(sip_msg) => {
-                            let remote_socket_addr = remote_addr.get_socketaddr()?;
-                            let sip_msg = SipConnection::update_msg_received(
-                                sip_msg,
-                                remote_socket_addr,
-                                remote_addr.r#type.unwrap_or_default(),
-                            )?;
-
-                            if let Err(e) = sender.send(TransportEvent::Incoming(
-                                sip_msg,
-                                sip_connection.clone(),
-                                remote_addr.clone(),
-                            )) {
-                                warn!(error = ?e, src = %remote_addr, "Error sending incoming message");
-                                break;
-                            }
-                        }
-                        Err(e) => {
-                            warn!(error = %e, src = %remote_addr, len = text.len(), "Error parsing SIP message");
-                        }
+                    if let Err(e) = self.receive(text.as_bytes(), &sender, &tag_seed).await {
+                        warn!(error = %e, src = %remote_addr, "Error handling incoming message");
+                        break;
                     }
                 }
                 Ok(Message::Binary(bin)) => {
@@ -395,20 +414,9 @@ impl StreamConnection for WebSocketConnection {
                         continue;
                     }
                     debug!(src = %remote_addr, "websocket binary message received");
-                    match SipMessage::try_from(bin) {
-                        Ok(sip_msg) => {
-                            if let Err(e) = sender.send(TransportEvent::Incoming(
-                                sip_msg,
-                                sip_connection.clone(),
-                                remote_addr.clone(),
-                            )) {
-                                warn!(error = ?e, src = %remote_addr, "Error sending incoming message");
-                                break;
-                            }
-                        }
-                        Err(e) => {
-                            warn!(error = %e, src = %remote_addr, "Error parsing SIP message from binary");
-                        }
+                    if let Err(e) = self.receive(&bin, &sender, &tag_seed).await {
+                        warn!(error = %e, src = %remote_addr, "Error handling incoming message");
+                        break;
                     }
                 }
                 Ok(Message::Ping(data)) => {

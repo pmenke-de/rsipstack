@@ -572,3 +572,154 @@ async fn tls_invalid_header_value_gets_400_and_the_connection_goes_on() {
     .await
     .unwrap();
 }
+
+#[cfg(feature = "websocket")]
+mod websocket {
+    use super::*;
+    use crate::transport::{stream::StreamConnection, websocket::WebSocketConnection, SipAddr};
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::{handshake::server, Message};
+    use tokio_tungstenite::WebSocketStream;
+
+    type Peer = WebSocketStream<tokio::net::TcpStream>;
+    type Incoming = tokio::sync::mpsc::UnboundedReceiver<TransportEvent>;
+
+    /// The peer of a served [`WebSocketConnection`], and the peer's port.
+    async fn ws_pair() -> (Peer, u16, Incoming) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let remote = SipAddr::new(crate::sip::Transport::Ws, addr.into());
+        let (connection, peer) = tokio::join!(WebSocketConnection::connect(&remote, None), async {
+            let (stream, _) = listener.accept().await.unwrap();
+            tokio_tungstenite::accept_hdr_async(
+                stream,
+                |_: &server::Request, mut response: server::Response| {
+                    let sip = "sip".parse().unwrap();
+                    response.headers_mut().insert("sec-websocket-protocol", sip);
+                    Ok(response)
+                },
+            )
+            .await
+            .unwrap()
+        });
+        let connection = connection.unwrap();
+        let (sender, incoming) = unbounded_channel();
+        tokio::spawn(async move { connection.serve_loop(sender, Duration::ZERO).await });
+        (peer, addr.port(), incoming)
+    }
+
+    fn message(binary: bool, bytes: &[u8]) -> Message {
+        if binary {
+            Message::Binary(bytes.to_vec().into())
+        } else {
+            Message::Text(String::from_utf8(bytes.to_vec()).unwrap().into())
+        }
+    }
+
+    /// [`malformed_stream`] with one WebSocket message for each SIP message.
+    async fn malformed_ws(
+        peer: &mut Peer,
+        incoming: &mut Incoming,
+        binary: bool,
+        invalid: &[u8],
+    ) -> Option<Response> {
+        let barrier = wire(
+            "INVITE sip:b@example.com SIP/2.0",
+            "192.0.2.1:5060",
+            "",
+            b"barrier",
+        );
+        peer.send(message(binary, invalid)).await.unwrap();
+        peer.send(message(binary, &barrier)).await.unwrap();
+        peer.send(message(true, b"\r\n\r\n")).await.unwrap();
+        let Some(TransportEvent::Incoming(valid, _, _)) = incoming.recv().await else {
+            panic!("no incoming message")
+        };
+        // RFC 3261 §18.2.1, for text and binary messages.
+        let via = valid.via_header().unwrap().value().to_string();
+        assert!(via.contains("received=127.0.0.1"), "{via}");
+        assert_eq!(
+            body(valid),
+            b"barrier",
+            "malformed message reached application"
+        );
+        let mut response = None;
+        loop {
+            match peer.next().await.unwrap().unwrap() {
+                Message::Binary(pong) if pong == b"\r\n".as_slice() => return response,
+                Message::Text(text) if response.is_none() => {
+                    response = Some(Response::try_from(text.as_str()).unwrap());
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn websocket_invalid_header_value_gets_400_and_the_connection_goes_on() {
+        timeout(Duration::from_secs(5), async {
+            let (mut peer, port, mut incoming) = ws_pair().await;
+            for binary in [false, true] {
+                for header in [
+                    "Expires: soon\r\n",
+                    "Max-Forwards: many\r\n",
+                    "Contact: <>\r\n",
+                    // A WebSocket message ends by itself, so this costs only
+                    // the message too.
+                    "Content-Length: 3\r\n",
+                ] {
+                    let invalid = wire(
+                        "INVITE sip:b@example.com SIP/2.0",
+                        "192.0.2.1:5060;rport",
+                        header,
+                        b"ab",
+                    );
+                    let first = malformed_ws(&mut peer, &mut incoming, binary, &invalid)
+                        .await
+                        .expect("no response");
+                    assert_bad_request(&first);
+                    let via = first.via_header().unwrap().value().to_string();
+                    assert!(via.contains("received=127.0.0.1"), "{via}");
+                    assert!(via.contains(&format!("rport={port}")), "{via}");
+                    // RFC 3261 §8.2.7: the same To tag for the same request.
+                    let second = malformed_ws(&mut peer, &mut incoming, binary, &invalid)
+                        .await
+                        .expect("no response");
+                    assert_eq!(
+                        first.to_header().unwrap().value(),
+                        second.to_header().unwrap().value()
+                    );
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn websocket_malformed_message_without_response_is_dropped() {
+        timeout(Duration::from_secs(5), async {
+            let (mut peer, _, mut incoming) = ws_pair().await;
+            let mut dropped: Vec<Vec<u8>> = [
+                "SIP/2.0 200 OK",
+                "ACK sip:b@example.com SIP/2.0",
+                "CANCEL sip:b@example.com SIP/2.0",
+            ]
+            .iter()
+            .map(|start| wire(start, "127.0.0.1:5060", "Expires: soon\r\n", b"ab"))
+            .collect();
+            // Without a Via, and no SIP at all.
+            dropped.push(b"OPTIONS sip:b@example.com SIP/2.0\r\nCSeq: 1 OPTIONS\r\n\r\n".to_vec());
+            dropped.push(b"hello".to_vec());
+            for binary in [false, true] {
+                for bytes in &dropped {
+                    let response = malformed_ws(&mut peer, &mut incoming, binary, bytes).await;
+                    let text = String::from_utf8_lossy(bytes);
+                    assert!(response.is_none(), "answered: {text}");
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+}

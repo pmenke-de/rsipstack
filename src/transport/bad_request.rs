@@ -88,8 +88,9 @@ pub(super) fn bad_request_response(
     }))
 }
 
-/// Logs a message with intact framing that a stream transport skips because
-/// of `error`, and returns the 400 to send on the same connection, if any.
+/// Logs a message with intact framing that a stream or WebSocket transport
+/// skips because of `error`, and returns the 400 to send on the same
+/// connection, if any.
 pub(super) fn reject_stream_message(
     packet: &[u8],
     error: &crate::sip::Error,
