@@ -1,4 +1,6 @@
 pub mod test_listener_api;
+#[cfg(unix)]
+pub mod test_nodelay;
 pub mod test_sipaddr;
 pub mod test_stream_close;
 pub mod test_stream_encoding;

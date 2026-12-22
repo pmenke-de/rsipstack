@@ -53,7 +53,9 @@ pub trait TlsStream: Send + Sync + 'static {
     fn local_addr(&self) -> Result<SocketAddr>;
 }
 
-/// Factory for outbound TLS sessions (SIPS client role). Owns the TCP dial.
+/// Factory for outbound TLS sessions (SIPS client role). Owns the TCP dial,
+/// and with it the socket options: a connector should turn Nagle's algorithm
+/// off, as the built-in transports do.
 #[async_trait::async_trait]
 pub trait TlsConnector: Send + Sync + 'static {
     async fn connect(
