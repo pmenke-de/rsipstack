@@ -154,16 +154,19 @@ impl WebSocketListenerConnection {
 
                     // Accept the WebSocket connection with custom header handling
                     let callback = |req: &Request, mut response: Response| {
-                        // Check if client requested 'sip' subprotocol
-                        if let Some(protocols) = req.headers().get("sec-websocket-protocol") {
-                            if let Ok(protocols_str) = protocols.to_str() {
-                                if protocols_str.contains("sip") {
-                                    // Add the 'sip' subprotocol to response
-                                    response
-                                        .headers_mut()
-                                        .insert("sec-websocket-protocol", "sip".parse().unwrap());
-                                }
-                            }
+                        // Answer the 'sip' subprotocol only when it is one of
+                        // the offered tokens, in one header or in several
+                        // (RFC 6455 sections 4.1 and 11.3.4).
+                        let offered = req.headers().get_all("sec-websocket-protocol");
+                        let offers_sip = offered
+                            .iter()
+                            .filter_map(|value| value.to_str().ok())
+                            .flat_map(|value| value.split(','))
+                            .any(|token| token.trim() == "sip");
+                        if offers_sip {
+                            response
+                                .headers_mut()
+                                .insert("sec-websocket-protocol", "sip".parse().unwrap());
                         }
                         Ok(response)
                     };

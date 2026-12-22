@@ -5,5 +5,7 @@ pub mod test_stream_idle_timeout;
 pub mod test_tls_reload;
 pub mod test_udp;
 pub mod test_via_received;
+#[cfg(feature = "websocket")]
+pub mod test_ws_subprotocol;
 
 pub mod test_message_framing;
