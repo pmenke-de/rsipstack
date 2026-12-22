@@ -1009,6 +1009,7 @@ impl DialogLayer {
             *dlg_inner.remote_uri.lock() = uri;
         }
         *dlg_inner.invite_destination.lock() = tx.destination.clone();
+        tx.dialog_destination = Some(dlg_inner.destination.clone());
         let dialog = InviteDialog::from_inner(Arc::new(dlg_inner));
         dialog.inner.lifecycle.lock().sender = self.inner.lifecycle_sender.lock().clone();
         dialog.inner.reserve_invite(&tx)?;

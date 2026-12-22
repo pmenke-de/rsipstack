@@ -181,6 +181,9 @@ pub struct Transaction {
     pub(crate) remote_cancel_source: Option<SipAddr>,
     // Unencoded dialog routes, retained across target refresh and auth retry.
     pub(crate) dialog_route_set: Option<Vec<crate::sip::Route>>,
+    // Where the ACK of a 2xx goes instead of its Contact, unless there is a
+    // route set (`Dialog::set_destination`).
+    pub(crate) dialog_destination: Option<Arc<Mutex<Option<SipAddr>>>>,
     successful_acks: AckCache,
     /// Defer the first successful ACK until an application supplies its body.
     pub(crate) defer_success_ack: bool,
@@ -242,6 +245,7 @@ impl Transaction {
             last_response_connection: None,
             remote_cancel_source: None,
             dialog_route_set: None,
+            dialog_destination: None,
             successful_acks: AckCache::new(),
             defer_success_ack: false,
             force_success_ack: false,
@@ -750,7 +754,8 @@ impl Transaction {
     /// Reuses an ACK cached by dialog identity and INVITE CSeq, or builds one
     /// from `last_response` +
     /// the original INVITE, resolves the destination (Contact for 2xx
-    /// per RFC 3261 §13.2.2.4; Via/Record-Route for 3xx-6xx per §17.1.1.3),
+    /// per RFC 3261 §13.2.2.4, or the address the dialog was given for its
+    /// requests; Via/Record-Route for 3xx-6xx per §17.1.1.3),
     /// and sends through either the supplied `connection` argument or, for
     /// 2xx responses, a transport-layer connection looked up from the
     /// resolved Contact. For connection-oriented transports the ACK reuses
@@ -847,7 +852,13 @@ impl Transaction {
                                 self.dialog_route_set.as_deref(),
                             )?;
                             let target = crate::sip::routing::next_hop(&ack.uri, &routes)?;
+                            let given = self
+                                .dialog_destination
+                                .as_ref()
+                                .filter(|_| routes.is_empty())
+                                .and_then(|destination| destination.lock().clone());
                             match self.endpoint_inner.locator.as_ref() {
+                                _ if given.is_some() => given,
                                 Some(locator) => match locator.locate(&target).await {
                                     Ok(addr) => Some(addr),
                                     Err(e) => {
