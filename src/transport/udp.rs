@@ -247,7 +247,10 @@ impl UdpConnection {
         use crate::sip::{Header, Method, Param, SipMessage, StatusCode, Transport};
         use sha2::{Digest, Sha256};
 
-        let (message, body_start) = crate::sip::parser::parse_message_head(packet)?;
+        // Unvalidated: a request whose Expires, Contact or Max-Forwards is
+        // broken still gets its 400, as long as the headers the response
+        // is built from parse (checked below).
+        let (message, body_start) = crate::sip::parser::parse_message_head_unvalidated(packet)?;
         let SipMessage::Request(mut request) = message else {
             return Ok(None);
         };

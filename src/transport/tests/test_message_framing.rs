@@ -251,6 +251,25 @@ async fn udp_duplicate_length_gets_400() {
     }
 }
 #[tokio::test]
+async fn udp_invalid_header_value_gets_400() {
+    // A well-framed request whose other headers are out of grammar is
+    // rejected by the parser too, and answered like a framing error.
+    for header in [
+        "Expires: soon\r\n",
+        "Max-Forwards: many\r\n",
+        "Contact: <>\r\n",
+    ] {
+        malformed_udp(
+            "INVITE sip:b@example.com SIP/2.0",
+            &format!("{header}Content-Length: 2\r\n"),
+            true,
+            true,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
 async fn udp_truncated_response_is_silently_discarded() {
     malformed_udp("SIP/2.0 200 OK", "Content-Length: 3\r\n", false, true).await;
 }
