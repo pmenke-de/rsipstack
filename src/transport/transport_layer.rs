@@ -717,15 +717,28 @@ impl TransportLayerInner {
                 }
             }
             let transport2 = transport.clone();
+            // A stream connection's own token ends the read loop as well: it
+            // is cancelled by `close()` and when the connection is retired,
+            // which a peer that has vanished would otherwise never answer.
+            // A channel connection's token stays the application's flow
+            // marker and does not end its loop.
+            let own_token = transport
+                .cancel_token()
+                .filter(|_| transport.is_stream())
+                .unwrap_or_else(|| sub_token.clone());
             let mut cancel_f = core::pin::pin!(sub_token.cancelled());
+            let mut own_cancel_f = core::pin::pin!(own_token.cancelled());
             let mut serve_f = core::pin::pin!(async {
                 transport2
                     .serve_loop(sender_clone.clone(), idle_timeout)
                     .await
             });
-            match crate::platform::select::select2(&mut cancel_f, &mut serve_f).await {
-                crate::platform::select::Either::A(()) => {}
-                crate::platform::select::Either::B(result) => {
+            match crate::platform::select::select3(&mut cancel_f, &mut own_cancel_f, &mut serve_f)
+                .await
+            {
+                crate::platform::select::Which3::A(()) | crate::platform::select::Which3::B(()) => {
+                }
+                crate::platform::select::Which3::C(result) => {
                     if let Err(e) = result {
                         warn!(addr=%transport.get_addr(), remote=%remote_addr, error = %e, "serve_loop error");
                     }

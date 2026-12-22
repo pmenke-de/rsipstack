@@ -1,5 +1,6 @@
 pub mod test_listener_api;
 pub mod test_sipaddr;
+pub mod test_stream_close;
 pub mod test_stream_encoding;
 pub mod test_stream_idle_timeout;
 #[cfg(feature = "rustls")]
