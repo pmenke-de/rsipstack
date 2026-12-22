@@ -2,6 +2,7 @@ use crate::sip::prelude::{HasHeaders, HeadersExt};
 use crate::sip::SipMessage;
 use crate::{
     transport::{
+        bad_request::reject_stream_message,
         connection::{TransportSender, KEEPALIVE_REQUEST, KEEPALIVE_RESPONSE},
         SipAddr, SipConnection, TransportEvent,
     },
@@ -50,24 +51,48 @@ impl std::fmt::Display for SipCodecType {
     }
 }
 
+/// A message with a header value out of grammar is an error, but it is taken
+/// from the buffer: decoding can go on with the next message.
 impl Decoder for SipCodec {
     type Item = SipCodecType;
     type Error = crate::Error;
 
     fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>> {
+        match self.next_frame(src)? {
+            Some(StreamFrame::Item(item)) => Ok(Some(item)),
+            Some(StreamFrame::Invalid { error, .. }) => Err(error.into()),
+            None => Ok(None),
+        }
+    }
+}
+
+/// What [`SipCodec`] finds at the front of a stream.
+enum StreamFrame {
+    Item(SipCodecType),
+    /// A message with intact framing and a header value out of grammar.
+    Invalid {
+        packet: BytesMut,
+        error: crate::sip::Error,
+    },
+}
+
+impl SipCodec {
+    /// Takes the next frame from `src`. An error means that the start of the
+    /// next message is unknown, so the connection cannot go on.
+    fn next_frame(&mut self, src: &mut BytesMut) -> Result<Option<StreamFrame>> {
         if src.len() >= 4 && &src[0..4] == KEEPALIVE_REQUEST {
             src.advance(4);
-            return Ok(Some(SipCodecType::KeepaliveRequest));
+            return Ok(Some(StreamFrame::Item(SipCodecType::KeepaliveRequest)));
         }
 
         if src.len() >= 2 && &src[0..2] == KEEPALIVE_RESPONSE {
             src.advance(2);
-            return Ok(Some(SipCodecType::KeepaliveResponse));
+            return Ok(Some(StreamFrame::Item(SipCodecType::KeepaliveResponse)));
         }
 
         if let Some(headers_end) = memmem::find(src, b"\r\n\r\n") {
             let (mut message, body_start) =
-                crate::sip::parser::parse_message_head(&src[..headers_end + 4])?;
+                crate::sip::parser::parse_message_head_unvalidated(&src[..headers_end + 4])?;
             let content_length = crate::sip::parser::content_length(message.headers())?
                 .ok_or_else(|| {
                     crate::Error::Error("Missing Content-Length on SIP stream".into())
@@ -78,12 +103,18 @@ impl Decoder for SipCodec {
                 .ok_or_else(|| crate::Error::Error("SIP message too large".into()))?;
             if src.len() >= total_len {
                 let msg_data = src.split_to(total_len);
+                if let Err(error) = crate::sip::parser::validate_message_headers(&message) {
+                    return Ok(Some(StreamFrame::Invalid {
+                        packet: msg_data,
+                        error,
+                    }));
+                }
                 let body = msg_data[body_start..].to_vec();
                 match &mut message {
                     SipMessage::Request(r) => r.body = body,
                     SipMessage::Response(r) => r.body = body,
                 }
-                return Ok(Some(SipCodecType::Message(message)));
+                return Ok(Some(StreamFrame::Item(SipCodecType::Message(message))));
             }
         }
 
@@ -165,6 +196,8 @@ where
 
         let remote_addr = self.remote_addr.clone();
 
+        // For the To tag of a stateless 400.
+        let tag_seed = crate::transaction::random_text(32);
         let mut codec = SipCodec::new();
         let mut buffer = BytesMut::with_capacity(MAX_SIP_MESSAGE_SIZE);
         let mut read_buf = BytesMut::with_capacity(MAX_SIP_MESSAGE_SIZE);
@@ -187,16 +220,23 @@ where
                 StreamRead::Data(Ok(n)) => {
                     buffer.extend_from_slice(&read_buf[0..n]);
 
-                    while let Some(msg) = codec.decode(&mut buffer)? {
-                        match msg {
-                            SipCodecType::Message(sip_msg) => {
+                    while let Some(frame) = codec.next_frame(&mut buffer)? {
+                        match frame {
+                            StreamFrame::Item(SipCodecType::Message(sip_msg)) => {
                                 info!(src = %remote_addr, raw_message = ?sip_msg.to_string(), "received message");
                                 let remote_socket_addr = remote_addr.get_socketaddr()?;
-                                let sip_msg = SipConnection::update_msg_received(
+                                let sip_msg = match SipConnection::update_msg_received(
                                     sip_msg,
                                     remote_socket_addr,
                                     remote_addr.r#type.unwrap_or_default(),
-                                )?;
+                                ) {
+                                    Ok(sip_msg) => sip_msg,
+                                    Err(e) => {
+                                        // Without a usable Via there is no response either.
+                                        warn!(src = %remote_addr, error = %e, "dropping a request without a usable Via");
+                                        continue;
+                                    }
+                                };
 
                                 if let Err(e) = sender.send(TransportEvent::Incoming(
                                     sip_msg,
@@ -207,10 +247,24 @@ where
                                     return Err(e.into());
                                 }
                             }
-                            SipCodecType::KeepaliveRequest => {
+                            StreamFrame::Item(SipCodecType::KeepaliveRequest) => {
                                 self.send_raw(KEEPALIVE_RESPONSE).await?;
                             }
-                            SipCodecType::KeepaliveResponse => {}
+                            StreamFrame::Item(SipCodecType::KeepaliveResponse) => {}
+                            // The next message starts right behind this one:
+                            // answer it if possible and keep the connection.
+                            StreamFrame::Invalid { packet, error } => {
+                                let response = reject_stream_message(
+                                    &packet,
+                                    &error,
+                                    remote_addr.get_socketaddr()?,
+                                    remote_addr.r#type.unwrap_or_default(),
+                                    &tag_seed,
+                                );
+                                if let Some(response) = response {
+                                    self.send_message(response.into()).await?;
+                                }
+                            }
                         }
                     }
                 }

@@ -232,7 +232,9 @@ fn validate_via_header(s: &str) -> Result<(), Error> {
     Ok(())
 }
 
-fn validate_message_headers(message: &SipMessage) -> Result<(), Error> {
+/// The checks of the header values. The framing of a message that fails them
+/// is intact, so a stream transport can skip it and read the next one.
+pub(crate) fn validate_message_headers(message: &SipMessage) -> Result<(), Error> {
     let request_method = match message {
         SipMessage::Request(req) => Some(&req.method),
         SipMessage::Response(_) => None,
