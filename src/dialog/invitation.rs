@@ -476,6 +476,9 @@ impl DialogLayer {
             params: vec![],
         };
         let recipient = to.uri.clone();
+        let needs_sips = std::iter::once(&recipient)
+            .chain(opt.route_set.first().map(|route| &route.uri))
+            .any(|uri| uri.scheme == Some(crate::sip::Scheme::Sips));
 
         let from = crate::sip::typed::From {
             display_name: opt.caller_display_name.clone(),
@@ -554,7 +557,10 @@ impl DialogLayer {
                     addr.r#type.unwrap_or(crate::sip::Transport::Tcp),
                 ));
             }
-            if addr.r#type == Some(crate::sip::Transport::Tls) {
+            // RFC 5630 section 5.1.1.2: the scheme follows the Request-URI
+            // and the topmost Route, not the transport. A `sip:` request
+            // over TLS has a `sip:` Contact.
+            if addr.r#type == Some(crate::sip::Transport::Tls) && needs_sips {
                 uri.scheme = Some(crate::sip::Scheme::Sips);
             }
             crate::sip::typed::Contact {

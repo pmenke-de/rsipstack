@@ -583,9 +583,12 @@ async fn test_make_invite_request_without_transport_uses_contact_as_is() -> crat
     Ok(())
 }
 
+/// RFC 5630 section 5.1.1.2: the Contact is `sips:` when the Request-URI or
+/// the topmost Route is, and `sip:` otherwise, over TLS too.
 #[cfg(feature = "rustls")]
 #[tokio::test]
-async fn test_make_invite_request_with_tls_transport_uses_sips_scheme() -> crate::Result<()> {
+async fn test_make_invite_request_over_tls_contact_scheme_follows_request_uri() -> crate::Result<()>
+{
     let token = CancellationToken::new();
     let tl = TransportLayer::new(token.child_token());
 
@@ -610,31 +613,46 @@ async fn test_make_invite_request_with_tls_transport_uses_sips_scheme() -> crate
         },
     };
 
-    let opt = crate::dialog::invitation::InviteOption {
-        caller: crate::sip::Uri::try_from("sip:alice@example.com")?,
-        callee: crate::sip::Uri::try_from("sip:bob@example.com")?,
-        contact: crate::sip::Uri::try_from("sip:alice@192.168.1.10:5061")?,
-        destination: Some(destination),
-        ..Default::default()
-    };
+    for (callee, route, scheme) in [
+        ("sip:bob@example.com", None, crate::sip::Scheme::Sip),
+        ("sips:bob@example.com", None, crate::sip::Scheme::Sips),
+        (
+            "sip:bob@example.com",
+            Some("<sip:proxy.example.com;lr>"),
+            crate::sip::Scheme::Sip,
+        ),
+        (
+            "sip:bob@example.com",
+            Some("<sips:proxy.example.com;lr>"),
+            crate::sip::Scheme::Sips,
+        ),
+    ] {
+        let route_set = route
+            .map(crate::sip::typed::Route::parse)
+            .transpose()?
+            .into_iter()
+            .collect();
+        let opt = crate::dialog::invitation::InviteOption {
+            caller: crate::sip::Uri::try_from("sip:alice@example.com")?,
+            callee: crate::sip::Uri::try_from(callee)?,
+            contact: crate::sip::Uri::try_from("sip:alice@192.168.1.10:5061")?,
+            destination: Some(destination.clone()),
+            route_set,
+            ..Default::default()
+        };
 
-    let request = dialog_layer.make_invite_request(&opt)?;
-    let contact = request.contact_header()?.typed()?;
-
-    // TLS should use sips scheme
-    assert_eq!(
-        contact.uri.scheme,
-        Some(crate::sip::Scheme::Sips),
-        "TLS contact should have sips scheme"
-    );
-    assert!(
-        contact
-            .uri
-            .params
-            .iter()
-            .any(|p| matches!(p, Param::Transport(Transport::Tls))),
-        "Contact should have Transport::Tls param"
-    );
+        let request = dialog_layer.make_invite_request(&opt)?;
+        let contact = request.contact_header()?.typed()?;
+        assert_eq!(contact.uri.scheme, Some(scheme), "{callee}, {route:?}");
+        assert!(
+            contact
+                .uri
+                .params
+                .iter()
+                .any(|p| matches!(p, Param::Transport(Transport::Tls))),
+            "Contact should have Transport::Tls param"
+        );
+    }
 
     Ok(())
 }
