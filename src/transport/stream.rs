@@ -59,7 +59,9 @@ impl Decoder for SipCodec {
 
     fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>> {
         match self.next_frame(src)? {
-            Some(StreamFrame::Item(item)) => Ok(Some(item)),
+            Some(StreamFrame::Message { message, .. }) => Ok(Some(SipCodecType::Message(message))),
+            Some(StreamFrame::KeepaliveRequest) => Ok(Some(SipCodecType::KeepaliveRequest)),
+            Some(StreamFrame::KeepaliveResponse) => Ok(Some(SipCodecType::KeepaliveResponse)),
             Some(StreamFrame::Invalid { error, .. }) => Err(error.into()),
             None => Ok(None),
         }
@@ -68,7 +70,14 @@ impl Decoder for SipCodec {
 
 /// What [`SipCodec`] finds at the front of a stream.
 enum StreamFrame {
-    Item(SipCodecType),
+    /// A message, and `packet` as it came: the parsed one does not have the
+    /// reason phrase of a response with a known status code.
+    Message {
+        message: SipMessage,
+        packet: BytesMut,
+    },
+    KeepaliveRequest,
+    KeepaliveResponse,
     /// A message with intact framing and a header value out of grammar.
     Invalid {
         packet: BytesMut,
@@ -82,12 +91,12 @@ impl SipCodec {
     fn next_frame(&mut self, src: &mut BytesMut) -> Result<Option<StreamFrame>> {
         if src.len() >= 4 && &src[0..4] == KEEPALIVE_REQUEST {
             src.advance(4);
-            return Ok(Some(StreamFrame::Item(SipCodecType::KeepaliveRequest)));
+            return Ok(Some(StreamFrame::KeepaliveRequest));
         }
 
         if src.len() >= 2 && &src[0..2] == KEEPALIVE_RESPONSE {
             src.advance(2);
-            return Ok(Some(StreamFrame::Item(SipCodecType::KeepaliveResponse)));
+            return Ok(Some(StreamFrame::KeepaliveResponse));
         }
 
         if let Some(headers_end) = memmem::find(src, b"\r\n\r\n") {
@@ -114,7 +123,10 @@ impl SipCodec {
                     SipMessage::Request(r) => r.body = body,
                     SipMessage::Response(r) => r.body = body,
                 }
-                return Ok(Some(StreamFrame::Item(SipCodecType::Message(message))));
+                return Ok(Some(StreamFrame::Message {
+                    message,
+                    packet: msg_data,
+                }));
             }
         }
 
@@ -222,8 +234,11 @@ where
 
                     while let Some(frame) = codec.next_frame(&mut buffer)? {
                         match frame {
-                            StreamFrame::Item(SipCodecType::Message(sip_msg)) => {
-                                info!(src = %remote_addr, raw_message = ?sip_msg.to_string(), "received message");
+                            StreamFrame::Message {
+                                message: sip_msg,
+                                packet,
+                            } => {
+                                info!(src = %remote_addr, raw_message = ?String::from_utf8_lossy(&packet), "received message");
                                 let remote_socket_addr = remote_addr.get_socketaddr()?;
                                 let sip_msg = match SipConnection::update_msg_received(
                                     sip_msg,
@@ -247,10 +262,10 @@ where
                                     return Err(e.into());
                                 }
                             }
-                            StreamFrame::Item(SipCodecType::KeepaliveRequest) => {
+                            StreamFrame::KeepaliveRequest => {
                                 self.send_raw(KEEPALIVE_RESPONSE).await?;
                             }
-                            StreamFrame::Item(SipCodecType::KeepaliveResponse) => {}
+                            StreamFrame::KeepaliveResponse => {}
                             // The next message starts right behind this one:
                             // answer it if possible and keep the connection.
                             StreamFrame::Invalid { packet, error } => {
@@ -399,6 +414,34 @@ mod tests {
         )
         .as_bytes()
         .to_vec()
+    }
+
+    /// The packet of a frame, which the log shows, is the message as it
+    /// came, with the reason phrase of the peer.
+    #[test]
+    fn a_frame_keeps_the_message_as_it_came() {
+        let response = concat!(
+            "SIP/2.0 403 Forbidden (sips URI unsupported)\r\n",
+            "Via: SIP/2.0/TLS pc33.atlanta.com;branch=z9hG4bK776\r\n",
+            "To: Bob <sip:bob@biloxi.com>;tag=9\r\n",
+            "From: Alice <sip:alice@atlanta.com>;tag=123\r\n",
+            "Call-ID: abc@test\r\n",
+            "CSeq: 1 INVITE\r\n",
+            "Content-Length: 4\r\n",
+            "\r\n",
+            "body"
+        );
+        let mut src = BytesMut::from(response);
+        src.extend_from_slice(&register_bytes());
+
+        let mut codec = make_codec();
+        let Some(StreamFrame::Message { message, packet }) = codec.next_frame(&mut src).unwrap()
+        else {
+            panic!("no message");
+        };
+        assert!(matches!(message, SipMessage::Response(_)));
+        assert_eq!(packet, response.as_bytes());
+        assert_eq!(src, register_bytes().as_slice());
     }
 
     // ── binary body ──────────────────────────────────────────────────────────
