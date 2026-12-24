@@ -5,6 +5,7 @@ pub mod test_nodelay;
 pub mod test_sipaddr;
 pub mod test_stream_close;
 pub mod test_stream_encoding;
+pub mod test_stream_from_addr;
 pub mod test_stream_idle_timeout;
 #[cfg(feature = "rustls")]
 pub mod test_tls_log_levels;

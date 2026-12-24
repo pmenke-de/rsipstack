@@ -10,8 +10,12 @@ use crate::{
     Result,
 };
 use core::time::Duration;
-use std::{fmt, sync::Arc};
-use tokio::net::TcpStream;
+use std::{
+    fmt,
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+};
+use tokio::net::{TcpSocket, TcpStream};
 use tracing::debug;
 
 type TcpInner =
@@ -27,6 +31,24 @@ pub(crate) fn set_nodelay(stream: &TcpStream) {
     }
 }
 
+/// Opens a connection to `remote`: from `source`, or from the address the
+/// system picks.
+pub(crate) async fn open(remote: SocketAddr, source: Option<IpAddr>) -> std::io::Result<TcpStream> {
+    let stream = match source {
+        Some(ip) => {
+            let socket = match remote {
+                SocketAddr::V4(_) => TcpSocket::new_v4()?,
+                SocketAddr::V6(_) => TcpSocket::new_v6()?,
+            };
+            socket.bind(SocketAddr::new(ip, 0))?;
+            socket.connect(remote).await?
+        }
+        None => TcpStream::connect(remote).await?,
+    };
+    set_nodelay(&stream);
+    Ok(stream)
+}
+
 #[derive(Clone)]
 pub struct TcpConnection {
     pub inner: Arc<TcpInner>,
@@ -38,9 +60,17 @@ impl TcpConnection {
         remote: &SipAddr,
         cancel_token: Option<CancellationToken>,
     ) -> Result<Self> {
-        let socket_addr = remote.get_socketaddr()?;
-        let stream = TcpStream::connect(socket_addr).await?;
-        set_nodelay(&stream);
+        Self::connect_from(remote, None, cancel_token).await
+    }
+
+    /// Like [`TcpConnection::connect`], but the connection comes from the
+    /// local address `source`, of the family of `remote`.
+    pub async fn connect_from(
+        remote: &SipAddr,
+        source: Option<IpAddr>,
+        cancel_token: Option<CancellationToken>,
+    ) -> Result<Self> {
+        let stream = open(remote.get_socketaddr()?, source).await?;
 
         let local_addr = SipAddr {
             r#type: Some(crate::sip::transport::Transport::Tcp),

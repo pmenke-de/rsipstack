@@ -19,7 +19,7 @@ use crate::transaction::key::TransactionKey;
 use crate::transport::connection::TransportReceiver;
 use crate::{transport::TransportEvent, Result};
 use async_trait::async_trait;
-use core::net::IpAddr;
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use core::sync::atomic::{AtomicU32, Ordering};
 use tracing::{debug, info, warn};
 
@@ -175,6 +175,8 @@ pub struct TransportLayerInner {
     /// `0` disables the timeout (legacy behavior). See
     /// [`DEFAULT_STREAM_IDLE_TIMEOUT_MS`].
     stream_idle_timeout_ms: AtomicU32,
+    /// See [`TransportLayer::set_source_addrs`].
+    source_addrs: RwLock<(Option<Ipv4Addr>, Option<Ipv6Addr>)>,
 }
 pub(crate) type TransportLayerInnerRef = Arc<TransportLayerInner>;
 
@@ -211,6 +213,7 @@ impl TransportLayer {
             #[cfg(all(feature = "platform-tokio", feature = "websocket"))]
             ws_path: RwLock::new(None),
             stream_idle_timeout_ms: AtomicU32::new(DEFAULT_STREAM_IDLE_TIMEOUT_MS),
+            source_addrs: RwLock::default(),
         };
         Self {
             outbound: None,
@@ -419,6 +422,18 @@ impl TransportLayer {
     pub fn stream_idle_timeout(&self) -> Duration {
         self.inner.stream_idle_timeout()
     }
+
+    /// Set the local addresses that outgoing TCP and TLS connections come
+    /// from, by the family of the peer. `None` leaves the choice to the
+    /// system, which is the default.
+    ///
+    /// On a host with several addresses the system may choose another one
+    /// than Via and Contact name, for example a temporary IPv6 address
+    /// (RFC 8981). An address the host does not have makes the connections
+    /// fail. WebSocket connections are not affected.
+    pub fn set_source_addrs(&self, v4: Option<Ipv4Addr>, v6: Option<Ipv6Addr>) {
+        *self.inner.source_addrs.write() = (v4, v6);
+    }
 }
 
 impl TransportLayerInner {
@@ -460,6 +475,17 @@ impl TransportLayerInner {
     /// Current stream idle timeout.
     fn stream_idle_timeout(&self) -> Duration {
         Duration::from_millis(self.stream_idle_timeout_ms.load(Ordering::Relaxed) as u64)
+    }
+
+    /// The local address for a connection to `target`.
+    #[cfg(feature = "platform-tokio")]
+    fn source_addr(&self, target: &SipAddr) -> Option<IpAddr> {
+        let (v4, v6) = *self.source_addrs.read();
+        match target.addr.host {
+            Host::IpAddr(IpAddr::V4(_)) => v4.map(IpAddr::V4),
+            Host::IpAddr(IpAddr::V6(_)) => v6.map(IpAddr::V6),
+            Host::Domain(_) => None,
+        }
     }
 
     #[cfg(all(feature = "platform-tokio", feature = "websocket"))]
@@ -629,9 +655,12 @@ impl TransportLayerInner {
             let sip_connection = match target.r#type {
                 #[cfg(feature = "platform-tokio")]
                 Some(Transport::Tcp) => {
-                    let connection =
-                        TcpConnection::connect(target, Some(self.cancel_token.child_token()))
-                            .await?;
+                    let connection = TcpConnection::connect_from(
+                        target,
+                        self.source_addr(target),
+                        Some(self.cancel_token.child_token()),
+                    )
+                    .await?;
                     SipConnection::Tcp(connection)
                 }
                 #[cfg(all(feature = "platform-tokio", feature = "rustls"))]
@@ -641,8 +670,9 @@ impl TransportLayerInner {
                     if effective_config.sni_hostname.is_none() {
                         effective_config.sni_hostname = original_domain;
                     }
-                    let connection = TlsConnection::connect(
+                    let connection = TlsConnection::connect_from(
                         target,
+                        self.source_addr(target),
                         Some(&effective_config),
                         None,
                         Some(self.cancel_token.child_token()),
