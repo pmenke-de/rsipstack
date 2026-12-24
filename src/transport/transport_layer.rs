@@ -141,9 +141,23 @@ impl DomainResolver for DefaultDomainResolver {
     }
 }
 
+/// A listening transport and the token that stops it alone.
+#[derive(Clone)]
+struct Listener {
+    connection: SipConnection,
+    stop: CancellationToken,
+}
+
+#[derive(Default)]
+struct Listeners {
+    /// The endpoint has started those that were there.
+    serving: bool,
+    all: Vec<Listener>,
+}
+
 pub struct TransportLayerInner {
     pub(crate) cancel_token: CancellationToken,
-    listens: Arc<RwLock<Vec<SipConnection>>>, // listening transports
+    listens: RwLock<Listeners>, // listening transports
     // outbound/inbound connections, keyed by remote address. A single remote
     // ip:port may own SEVERAL live stream connections (NAT port reuse / shared
     // office egress), so the value is a list — never fold: overwriting here is
@@ -186,7 +200,7 @@ impl TransportLayer {
         let (transport_tx, transport_rx) = mpsc::unbounded_channel();
         let inner = TransportLayerInner {
             cancel_token,
-            listens: Arc::new(RwLock::new(Vec::new())),
+            listens: RwLock::new(Listeners::default()),
             connections: Arc::new(RwMap::new()),
             transport_tx,
             transport_rx: Mutex::new(Some(transport_rx)),
@@ -223,10 +237,31 @@ impl TransportLayer {
         Self::new_with_domain_resolver(cancel_token, domain_resolver)
     }
 
+    /// Add a listener. It starts with the endpoint, or at once when the
+    /// endpoint is serving already. A listener that cannot start (its port is
+    /// taken) is only logged; [`TransportLayer::serve_transport`] reports it.
     pub fn add_transport(&self, transport: SipConnection) {
-        self.inner.add_listener(transport)
+        let (listener, serving) = self.inner.push_listener(transport);
+        if serving {
+            let inner = self.inner.clone();
+            crate::platform::spawn_detached(inner.serve_or_log(listener));
+        }
     }
 
+    /// Start a listener on a layer whose endpoint is serving, and add it.
+    /// When it cannot start, the error is returned and nothing is added.
+    ///
+    /// Before the endpoint serves, use [`TransportLayer::add_transport`]: the
+    /// endpoint would start this listener a second time.
+    pub async fn serve_transport(&self, transport: SipConnection) -> Result<()> {
+        let listener = self.inner.listener(transport);
+        self.inner.clone().serve_listener(listener.clone()).await?;
+        self.inner.listens.write().all.push(listener);
+        Ok(())
+    }
+
+    /// Remove the listeners at `addr` and stop them. Connections they have
+    /// accepted go on.
     pub fn del_transport(&self, addr: &SipAddr) {
         self.inner.del_listener(addr)
     }
@@ -273,15 +308,13 @@ impl TransportLayer {
 
     /// Start registered listeners. Endpoint owns startup after claiming the event receiver.
     pub(crate) async fn serve_listens(&self) -> Result<()> {
-        let listens = self.inner.listens.read().clone();
-        for transport in listens {
-            let addr = transport.get_addr().clone();
-            match TransportLayerInner::serve_listener(self.inner.clone(), transport).await {
-                Ok(()) => {}
-                Err(e) => {
-                    warn!(error = ?e, %addr, "Failed to serve listener");
-                }
-            }
+        let listens = {
+            let mut listens = self.inner.listens.write();
+            listens.serving = true;
+            listens.all.clone()
+        };
+        for listener in listens {
+            self.inner.clone().serve_or_log(listener).await;
         }
         Ok(())
     }
@@ -291,8 +324,9 @@ impl TransportLayer {
             .inner
             .listens
             .read()
+            .all
             .iter()
-            .map(|t| t.get_addr().to_owned())
+            .map(|t| t.connection.get_addr().to_owned())
             .collect();
         self.inner.connections.with(|m| {
             for conn in m.values().flatten() {
@@ -315,8 +349,9 @@ impl TransportLayer {
         self.inner
             .listens
             .read()
+            .all
             .iter()
-            .map(|t| t.get_addr().to_owned())
+            .map(|t| t.connection.get_addr().to_owned())
             .collect()
     }
 
@@ -432,12 +467,35 @@ impl TransportLayerInner {
         self.ws_path.read().clone()
     }
 
+    /// Add a listener without starting it, see
+    /// [`TransportLayer::add_transport`].
     pub fn add_listener(&self, connection: SipConnection) {
-        self.listens.write().push(connection);
+        self.push_listener(connection);
+    }
+
+    fn listener(&self, connection: SipConnection) -> Listener {
+        Listener {
+            connection,
+            stop: self.cancel_token.child_token(),
+        }
+    }
+
+    /// Returns the listener, and whether the endpoint is serving.
+    fn push_listener(&self, connection: SipConnection) -> (Listener, bool) {
+        let listener = self.listener(connection);
+        let mut listens = self.listens.write();
+        listens.all.push(listener.clone());
+        (listener, listens.serving)
     }
 
     pub(super) fn del_listener(&self, addr: &SipAddr) {
-        self.listens.write().retain(|t| t.get_addr() != addr);
+        self.listens.write().all.retain(|listener| {
+            let stays = listener.connection.get_addr() != addr;
+            if !stays {
+                listener.stop.cancel();
+            }
+            stays
+        });
     }
 
     pub(super) fn add_connection(&self, connection: SipConnection) {
@@ -624,7 +682,11 @@ impl TransportLayerInner {
         };
         let mut first_udp = None;
         let mut any_udp = None;
-        for transport in listens.iter() {
+        for Listener {
+            connection: transport,
+            ..
+        } in listens.all.iter()
+        {
             let addr = transport.get_addr();
             if addr.r#type == Some(Transport::Udp) {
                 if any_udp.is_none() {
@@ -657,7 +719,18 @@ impl TransportLayerInner {
         ))
     }
 
-    pub(super) async fn serve_listener(self: Arc<Self>, transport: SipConnection) -> Result<()> {
+    async fn serve_or_log(self: Arc<Self>, listener: Listener) {
+        let addr = listener.connection.get_addr().clone();
+        if let Err(e) = self.serve_listener(listener).await {
+            warn!(error = ?e, %addr, "Failed to serve listener");
+        }
+    }
+
+    async fn serve_listener(self: Arc<Self>, listener: Listener) -> Result<()> {
+        let Listener {
+            connection: transport,
+            stop,
+        } = listener;
         // consumed by the transport arms below
         #[cfg_attr(not(feature = "platform-tokio"), allow(unused_variables))]
         let sender = self.transport_tx.clone();
@@ -669,21 +742,27 @@ impl TransportLayerInner {
             SipConnection::Udp(transport) => {
                 let transport_layer_inner = self.clone();
                 crate::platform::spawn_detached(async move {
+                    let mut stop_f = core::pin::pin!(stop.cancelled());
+                    let mut serve_f =
+                        core::pin::pin!(transport
+                            .serve_loop_with_whitelist(sender, Some(transport_layer_inner)));
                     // embassy spawn demands `Output = ()`; the loop logs its
                     // own exit, so the Result carries no information here.
-                    let _ = transport
-                        .serve_loop_with_whitelist(sender, Some(transport_layer_inner))
-                        .await;
+                    crate::platform::select::select2(&mut stop_f, &mut serve_f).await;
                 });
                 Ok(())
             }
             #[cfg(feature = "platform-tokio")]
-            SipConnection::TcpListener(connection) => connection.serve_listener(self.clone()).await,
+            SipConnection::TcpListener(connection) => {
+                connection.serve_until(self.clone(), stop).await
+            }
             #[cfg(all(feature = "platform-tokio", feature = "rustls"))]
-            SipConnection::TlsListener(connection) => connection.serve_listener(self.clone()).await,
+            SipConnection::TlsListener(connection) => {
+                connection.serve_until(self.clone(), stop).await
+            }
             #[cfg(all(feature = "platform-tokio", feature = "websocket"))]
             SipConnection::WebSocketListener(connection) => {
-                connection.serve_listener(self.clone()).await
+                connection.serve_until(self.clone(), stop).await
             }
 
             _ => {
