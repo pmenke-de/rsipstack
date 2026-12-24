@@ -17,7 +17,12 @@ use rustls::crypto::CryptoProvider;
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use socket2::{Protocol, Type};
-use std::{fmt, fmt::Debug, net::SocketAddr, sync::Arc};
+use std::{
+    fmt,
+    fmt::Debug,
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::{
     rustls::{pki_types, pki_types::pem::PemObject, ClientConfig, RootCertStore, ServerConfig},
@@ -604,6 +609,19 @@ impl TlsConnection {
         custom_verifier: Option<Arc<dyn ServerCertVerifier>>,
         cancel_token: Option<CancellationToken>,
     ) -> Result<Self> {
+        Self::connect_from(remote_addr, None, tls_config, custom_verifier, cancel_token).await
+    }
+
+    /// Like [`TlsConnection::connect`], but the connection comes from the
+    /// local address `source`, of the family of `remote_addr`. A platform
+    /// connector opens the TCP connection itself and does not get it.
+    pub async fn connect_from(
+        remote_addr: &SipAddr,
+        source: Option<IpAddr>,
+        tls_config: Option<&TlsConfig>,
+        custom_verifier: Option<Arc<dyn ServerCertVerifier>>,
+        cancel_token: Option<CancellationToken>,
+    ) -> Result<Self> {
         // A registered platform connector (embedded backends) takes
         // precedence over the built-in rustls path.
         if let Some(connector) = crate::platform::tls::client_connector() {
@@ -685,8 +703,7 @@ impl TlsConnection {
             .map_err(|_| Error::Error(format!("Invalid DNS name: {}", domain_string)))?
             .to_owned();
 
-        let stream = TcpStream::connect(socket_addr).await?;
-        crate::transport::tcp::set_nodelay(&stream);
+        let stream = crate::transport::tcp::open(socket_addr, source).await?;
         let local_addr = SipAddr {
             r#type: Some(crate::sip::transport::Transport::Tls),
             addr: stream.local_addr()?.into(),
