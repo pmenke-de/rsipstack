@@ -40,6 +40,16 @@ impl TcpListenerConnection {
         &self,
         transport_layer_inner: TransportLayerInnerRef,
     ) -> Result<()> {
+        let stop = transport_layer_inner.cancel_token.child_token();
+        self.serve_until(transport_layer_inner, stop).await
+    }
+
+    /// Accepts connections until `stop` fires, a child of the layer's token.
+    pub(crate) async fn serve_until(
+        &self,
+        transport_layer_inner: TransportLayerInnerRef,
+        stop: CancellationToken,
+    ) -> Result<()> {
         let local = self.inner.local_addr.get_socketaddr()?;
         let socket = crate::platform::net::socket_for(local, Type::STREAM, Protocol::TCP)?;
         if let Err(e) = socket.set_reuse_address(true) {
@@ -52,19 +62,17 @@ impl TcpListenerConnection {
         let listener_local_addr = self.get_addr().clone();
         crate::platform::spawn(async move {
             loop {
-                let (stream, remote_addr) =
-                    match accept_or_cancelled(&listener, &transport_layer_inner.cancel_token).await
-                    {
-                        Some(Ok((stream, remote_addr))) => (stream, remote_addr),
-                        Some(Err(e)) => {
-                            warn!(error = ?e, "Failed to accept connection");
-                            continue;
-                        }
-                        None => {
-                            debug!(local = %listener_local_addr, "TCP listener cancelled");
-                            break;
-                        }
-                    };
+                let (stream, remote_addr) = match accept_or_cancelled(&listener, &stop).await {
+                    Some(Ok((stream, remote_addr))) => (stream, remote_addr),
+                    Some(Err(e)) => {
+                        warn!(error = ?e, "Failed to accept connection");
+                        continue;
+                    }
+                    None => {
+                        debug!(local = %listener_local_addr, "TCP listener cancelled");
+                        break;
+                    }
+                };
                 if !transport_layer_inner.is_whitelisted(remote_addr.ip()).await {
                     debug!(remote = %remote_addr, "tcp connection rejected by whitelist");
                     continue;

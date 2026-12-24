@@ -1,3 +1,4 @@
+pub mod test_changing_listeners;
 pub mod test_listener_api;
 #[cfg(unix)]
 pub mod test_nodelay;
